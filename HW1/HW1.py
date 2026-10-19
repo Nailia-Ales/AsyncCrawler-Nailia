@@ -23,20 +23,18 @@ class AsyncCrawler:
         self.active_requests = 0
         self.session: Optional[aiohttp.ClientSession] = None
 
+    async def _ensure_session(self) -> None:
+        if self.session is None or self.session.closed:
+            timeout = aiohttp.ClientTimeout(
+                total=10,
+                connect=5,
+                sock_read=5
+            )
+            self.session = aiohttp.ClientSession(timeout=timeout)
+            logging.info("HTTP-сессия создана")
+
     async def start(self) -> None:
-        """Создаёт HTTP-сессию, если она ещё не открыта."""
-        if self.session is not None and not self.session.closed:
-            logging.info("HTTP-сессия уже открыта")
-            return
-
-        timeout = aiohttp.ClientTimeout(
-            total=10,
-            connect=5,
-            sock_read=5
-        )
-
-        self.session = aiohttp.ClientSession(timeout=timeout)
-        logging.info("HTTP-сессия создана")
+        await self._ensure_session()
 
     async def close(self) -> None:
         """Безопасно закрывает HTTP-сессию."""
@@ -45,12 +43,7 @@ class AsyncCrawler:
             logging.info("HTTP-сессия закрыта")
 
     async def fetch_url(self, url: str) -> Optional[str]:
-        """Загружает страницу. При сетевой ошибке возвращает None."""
-        if self.session is None or self.session.closed:
-            raise RuntimeError(
-                "HTTP-сессия не открыта. Сначала вызови start()."
-            )
-
+        await self._ensure_session()
         async with self.semaphore:
             self.active_requests += 1
 
@@ -126,18 +119,12 @@ async def main() -> None:
     crawler = AsyncCrawler(max_concurrent=2)
 
     try:
-        await crawler.start()
-
         # 1. Последовательная загрузка
         logging.info("Начинаем последовательную загрузку")
-
         start_time = time.perf_counter()
-
         for url in urls:
             await crawler.fetch_url(url)
-
         sequential_time = time.perf_counter() - start_time
-
         print(
             f"\nПоследовательная загрузка: "
             f"{sequential_time:.2f} секунд"
@@ -145,13 +132,9 @@ async def main() -> None:
 
         # 2. Конкурентная загрузка
         logging.info("Начинаем конкурентную загрузку")
-
         start_time = time.perf_counter()
-
         results = await crawler.fetch_urls(urls)
-
         concurrent_time = time.perf_counter() - start_time
-
         print(
             f"Конкурентная загрузка: "
             f"{concurrent_time:.2f} секунд"
@@ -159,18 +142,15 @@ async def main() -> None:
 
         # 3. Результаты загрузки
         print("\nРезультаты:")
-
         for url, html in results.items():
             if html is not None:
                 print(f"{url} — успешно")
             else:
                 print(f"{url} — ошибка")
-
         successful = sum(
             1 for html in results.values()
             if html is not None
         )
-
         print(
             f"\nУспешно загружено: "
             f"{successful} из {len(urls)} страниц"
@@ -180,7 +160,6 @@ async def main() -> None:
         if concurrent_time > 0:
             speedup = sequential_time / concurrent_time
             print(f"Ускорение: {speedup:.2f}x")
-
             if concurrent_time < sequential_time:
                 print("Конкурентная загрузка оказалась быстрее.")
             else:
@@ -188,7 +167,6 @@ async def main() -> None:
                     "В этом запуске конкурентная загрузка "
                     "не оказалась быстрее."
                 )
-
     finally:
         await crawler.close()
 
