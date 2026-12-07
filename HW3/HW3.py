@@ -8,10 +8,9 @@ import time
 
 from contextlib import asynccontextmanager
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urldefrag
 
-from HW1.HW1 import AsyncCrawler
-from HW2.HW2 import HTMLParser
+from HW2.HW2 import ParsingCrawler as HW2ParsingCrawler
 
 
 logging.basicConfig(
@@ -92,7 +91,6 @@ class CrawlerQueue:
 
         self._active_urls.discard(url)
         self.processed_urls.add(url)
-
         self._event.set()
 
     def mark_failed(self, url: str, error: str) -> None:
@@ -100,7 +98,6 @@ class CrawlerQueue:
 
         self._active_urls.discard(url)
         self.failed_urls[url] = error
-
         self._event.set()
 
     def get_stats(self) -> dict:
@@ -142,18 +139,13 @@ class SemaphoreManager:
                 "max_per_domain должен быть не меньше 1"
             )
 
-        # Глобальный семафор.
         self.global_semaphore = asyncio.Semaphore(
             max_concurrent
         )
 
-        # Максимум запросов к одному домену.
         self.max_per_domain = max_per_domain
-
-        # Отдельные семафоры для доменов.
         self.domain_semaphores = {}
 
-        # Счётчики активных задач.
         self.active_tasks = 0
         self.active_by_domain = {}
 
@@ -172,11 +164,8 @@ class SemaphoreManager:
         """Ограничивает количество одновременных запросов."""
 
         domain = urlparse(url).hostname or "unknown"
-
         domain_semaphore = self._get_domain_semaphore(domain)
 
-        # Сначала глобальное ограничение,
-        # затем ограничение конкретного домена.
         async with self.global_semaphore:
             async with domain_semaphore:
 
@@ -218,11 +207,31 @@ class SemaphoreManager:
 
 
 # ============================================================
-# 3. ParsingCrawler — расширенный краулер
+# 3. AsyncCrawler — единый накопительный класс ДЗ1–ДЗ3
 # ============================================================
 
-class ParsingCrawler(AsyncCrawler):
-    """Краулер с очередью, фильтрацией и контролем глубины."""
+class AsyncCrawler(HW2ParsingCrawler):
+    """
+    Полноценный краулер, объединяющий функциональность
+    первого, второго и третьего домашних заданий.
+
+    ДЗ1:
+        fetch_url()
+        fetch_urls()
+        close()
+
+    ДЗ2:
+        fetch_and_parse()
+        HTMLParser
+
+    ДЗ3:
+        crawl()
+        очередь URL
+        контроль конкурентности
+        глубина обхода
+        фильтрация URL
+        статистика
+    """
 
     def __init__(
         self,
@@ -230,12 +239,13 @@ class ParsingCrawler(AsyncCrawler):
         max_depth: int = 2,
         max_per_domain: int = 3
     ):
+        # Получаем функциональность ДЗ1 и ДЗ2.
         super().__init__(max_concurrent)
 
         if max_depth < 0:
-            raise ValueError("max_depth не может быть отрицательным")
-
-        self.parser = HTMLParser()
+            raise ValueError(
+                "max_depth не может быть отрицательным"
+            )
 
         self.max_depth = max_depth
 
@@ -246,22 +256,23 @@ class ParsingCrawler(AsyncCrawler):
             max_per_domain=max_per_domain
         )
 
-        # Посещённые URL.
         self.visited_urls = set()
-
-        # URL с ошибками.
         self.failed_urls = {}
-
-        # Результаты успешно обработанных страниц.
         self.processed_urls = {}
 
-        # Глубина каждого URL.
         self.url_depths = {}
-
-        # Общее количество URL, добавленных в очередь.
         self.scheduled_count = 0
 
         self.start_time = None
+
+    def _normalize_url(self, url: str) -> str:
+        """Удаляет fragment из URL для исключения дубликатов."""
+
+        url = url.strip()
+
+        normalized_url, _ = urldefrag(url)
+
+        return normalized_url
 
     def _matches_patterns(
         self,
@@ -331,6 +342,12 @@ class ParsingCrawler(AsyncCrawler):
     ) -> bool:
         """Проверяет URL и добавляет его в очередь."""
 
+        if not isinstance(url, str) or not url.strip():
+            return False
+
+        # Нормализуем URL перед проверками.
+        url = self._normalize_url(url)
+
         # Проверяем максимальную глубину.
         if depth > self.max_depth:
             return False
@@ -343,7 +360,7 @@ class ParsingCrawler(AsyncCrawler):
         if not self.parser.is_valid_url(url):
             return False
 
-        # Проверяем домен.
+        # Проверяем домен, если задано ограничение.
         if same_domain_only and base_domain:
             if not self._is_same_domain(url, base_domain):
                 return False
@@ -403,7 +420,9 @@ class ParsingCrawler(AsyncCrawler):
         """Выполняет обход сайта с ограничением глубины."""
 
         if max_pages < 1:
-            raise ValueError("max_pages должен быть не меньше 1")
+            raise ValueError(
+                "max_pages должен быть не меньше 1"
+            )
 
         # Сбрасываем состояние перед новым обходом.
         self.queue = CrawlerQueue()
@@ -417,9 +436,10 @@ class ParsingCrawler(AsyncCrawler):
 
         # Собираем домены стартовых URL.
         base_domains = {
-            urlparse(url).hostname.lower()
+            urlparse(self._normalize_url(url)).hostname.lower()
             for url in start_urls
-            if self.parser.is_valid_url(url)
+            if isinstance(url, str)
+            and self.parser.is_valid_url(url)
             and urlparse(url).hostname
         }
 
@@ -463,7 +483,7 @@ class ParsingCrawler(AsyncCrawler):
                             depth
                         )
 
-                        # Загружаем HTML.
+                        # Загружаем HTML с помощью метода ДЗ1.
                         html = await self.fetch_url(url)
 
                         if html is None:
@@ -475,7 +495,7 @@ class ParsingCrawler(AsyncCrawler):
                             self._print_progress()
                             continue
 
-                        # Парсим HTML.
+                        # Разбираем HTML с помощью парсера ДЗ2.
                         result = await self.parser.parse_html(
                             html,
                             url
@@ -489,7 +509,10 @@ class ParsingCrawler(AsyncCrawler):
 
                             for link in result["links"]:
 
-                                # Проверяем принадлежность к стартовым доменам.
+                                link = self._normalize_url(link)
+
+                                # Проверяем принадлежность
+                                # к одному из стартовых доменов.
                                 if same_domain_only:
                                     allowed = any(
                                         self._is_same_domain(
@@ -511,7 +534,7 @@ class ParsingCrawler(AsyncCrawler):
                                     exclude_patterns=exclude_patterns
                                 )
 
-                        # Важно: отмечаем страницу обработанной
+                        # Отмечаем страницу обработанной
                         # только после добавления найденных ссылок.
                         self.queue.mark_processed(url)
 
@@ -528,6 +551,7 @@ class ParsingCrawler(AsyncCrawler):
                     )
 
                     self.failed_urls[url] = error_message
+
                     self.queue.mark_failed(
                         url,
                         error_message
@@ -666,7 +690,7 @@ async def test_filters_and_depth():
 
     print("\n=== Тест фильтрации URL ===")
 
-    crawler = ParsingCrawler(
+    crawler = AsyncCrawler(
         max_concurrent=2,
         max_depth=2
     )
@@ -707,19 +731,16 @@ async def test_filters_and_depth():
 
     print("\n=== Тест ограничения глубины ===")
 
-    # Глубина 0 допустима.
     depth_0 = crawler._add_url(
         "https://example.com/page0",
         depth=0
     )
 
-    # Глубина 2 допустима.
     depth_2 = crawler._add_url(
         "https://example.com/page2",
         depth=2
     )
 
-    # Глубина 3 превышает max_depth=2.
     depth_3 = crawler._add_url(
         "https://example.com/page3",
         depth=3
@@ -748,7 +769,8 @@ async def main():
 
     print("\n=== Запуск краулера ===")
 
-    crawler = ParsingCrawler(
+    # Создаём единый AsyncCrawler ДЗ1–ДЗ3.
+    crawler = AsyncCrawler(
         max_concurrent=5,
         max_depth=2,
         max_per_domain=2
@@ -761,7 +783,7 @@ async def main():
     try:
         results = await crawler.crawl(
             start_urls=start_urls,
-            max_pages=20,
+            max_pages=40,
             same_domain_only=True,
             exclude_patterns=[
                 r"/download/",
@@ -769,7 +791,7 @@ async def main():
             ]
         )
 
-        # Сохраняем все результаты и ошибки в JSON.
+        # Сохраняем результаты и ошибки в JSON.
         output_data = {
             "pages": results,
             "failed_urls": crawler.failed_urls,
