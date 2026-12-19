@@ -1,0 +1,54 @@
+{
+  "crawler": {
+    "max_concurrent": 5,
+    "max_depth": 2,
+    "max_per_domain": 2,
+    "requests_per_second": 1.0,
+    "per_domain": true,
+    "respect_robots": true,
+    "min_delay": 0.5,
+    "jitter": 0.2,
+    "user_agent": "MyBot/1.0",
+    "connect_timeout": 5,
+    "read_timeout": 10,
+    "total_timeout": 15,
+    "circuit_breaker_enabled": true
+  },
+  "crawl": {
+    "start_urls": [
+      "https://www.python.org"
+    ],
+    "max_pages": 40,
+    "same_domain_only": true,
+    "include_patterns": [],
+    "exclude_patterns": [
+      "/download/",
+      "/accounts/"
+    ]
+  },
+  "sitemap": {
+    "enabled": true,
+    "urls": [],
+    "max_sitemaps": 100
+  },
+  "storage": {
+    "enabled": true,
+    "directory": "crawler_data",
+    "formats": [
+      "json",
+      "csv",
+      "sqlite"
+    ],
+    "batch_size": 10
+  },
+  "logging": {
+    "level": "INFO",
+    "file": "logs/crawler.log",
+    "max_bytes": 5000000,
+    "backup_count": 3
+  },
+  "output": {
+    "json": "results.json",
+    "html": "report.html"
+  }
+}
