@@ -121,7 +121,6 @@ class RobotsParser:
     def __init__(self, user_agent: str = "*"):
         self.user_agent = user_agent
 
-        # Кэш правил для каждого домена.
         self.cache = {}
 
         self.session = None
@@ -173,8 +172,6 @@ class RobotsParser:
                     )
 
                 elif response.status == 404:
-                    # Если файл отсутствует,
-                    # специальных ограничений нет.
                     parser.parse([])
 
                     logging.info(
@@ -183,8 +180,6 @@ class RobotsParser:
                     )
 
                 else:
-                    # При другой ошибке безопаснее
-                    # временно запретить обход.
                     parser.parse([
                         "User-agent: *",
                         "Disallow: /"
@@ -197,7 +192,6 @@ class RobotsParser:
 
         except (aiohttp.ClientError, asyncio.TimeoutError) as error:
 
-            # При сетевой ошибке безопаснее запретить обход.
             parser.parse([
                 "User-agent: *",
                 "Disallow: /"
@@ -384,8 +378,10 @@ class AsyncCrawler(Day3Crawler):
         Перед каждым запросом:
         1. Проверяет robots.txt.
         2. Ожидает разрешения RateLimiter.
-        3. Учитывает min_delay и jitter.
-        4. При временной ошибке использует backoff.
+        3. Получает глобальный семафор.
+        4. Получает доменный семафор.
+        5. Выполняет HTTP-запрос.
+        6. При временной ошибке использует backoff.
         """
 
         # Проверяем robots.txt до отправки запроса.
@@ -400,7 +396,7 @@ class AsyncCrawler(Day3Crawler):
 
         for attempt in range(self.max_retries + 1):
 
-            # Получаем Crawl-delay именно для текущего домена.
+            # Получаем Crawl-delay текущего домена.
             crawl_delay = 0.0
 
             if self.respect_robots:
@@ -422,7 +418,8 @@ class AsyncCrawler(Day3Crawler):
                 + random_delay
             )
 
-            # Ждём разрешения на отправку запроса.
+            # Сначала ждём разрешения RateLimiter.
+            # Пока ждём, семафоры не занимаются.
             await self.rate_limiter.acquire(
                 domain=rate_limit_domain,
                 min_interval=required_delay
@@ -431,43 +428,53 @@ class AsyncCrawler(Day3Crawler):
             try:
                 session = await self._get_session()
 
-                async with session.get(url) as response:
+                # ГЛАВНОЕ ИСПРАВЛЕНИЕ:
+                # Используем SemaphoreManager из HW3.
+                #
+                # Он ограничивает одновременно выполняемые
+                # запросы глобально и отдельно по доменам.
+                #
+                # Семафоры освобождаются автоматически
+                # при выходе из блока async with.
+                async with self.semaphore_manager.limit(url):
 
-                    if response.status == 200:
-                        html = await response.text()
+                    async with session.get(url) as response:
 
-                        self.successful_requests += 1
+                        if response.status == 200:
+                            html = await response.text()
 
-                        logging.info(
-                            "Страница загружена: %s",
+                            self.successful_requests += 1
+
+                            logging.info(
+                                "Страница загружена: %s",
+                                url
+                            )
+
+                            return html
+
+                        if response.status in (
+                            429,
+                            500,
+                            502,
+                            503,
+                            504
+                        ):
+                            raise aiohttp.ClientResponseError(
+                                request_info=response.request_info,
+                                history=response.history,
+                                status=response.status,
+                                message="Временная ошибка сервера"
+                            )
+
+                        logging.warning(
+                            "Ошибка HTTP %s при загрузке %s",
+                            response.status,
                             url
                         )
 
-                        return html
+                        self.failed_requests += 1
 
-                    if response.status in (
-                        429,
-                        500,
-                        502,
-                        503,
-                        504
-                    ):
-                        raise aiohttp.ClientResponseError(
-                            request_info=response.request_info,
-                            history=response.history,
-                            status=response.status,
-                            message="Временная ошибка сервера"
-                        )
-
-                    logging.warning(
-                        "Ошибка HTTP %s при загрузке %s",
-                        response.status,
-                        url
-                    )
-
-                    self.failed_requests += 1
-
-                    return None
+                        return None
 
             except (
                 aiohttp.ClientError,
@@ -626,8 +633,9 @@ async def test_robots_parser():
         await robots.close()
 
 
-
 async def test_blocked_url():
+    """Проверяет блокировку URL по robots.txt."""
+
     print("\n=== Тест блокировки URL ===")
 
     parser = RobotFileParser()
@@ -661,9 +669,95 @@ async def test_blocked_url():
     print("Тест блокировки URL пройден!")
 
 
+# ============================================================
+# 5. Тест глобального и доменного ограничения
+# ============================================================
+
+async def test_semaphore_limits():
+    """
+    Проверяет, что SemaphoreManager действительно
+    ограничивает количество одновременных запросов.
+    """
+
+    print("\n=== Тест SemaphoreManager ===")
+
+    crawler = AsyncCrawler(
+        max_concurrent=2,
+        max_per_domain=1,
+        respect_robots=False
+    )
+
+    active_requests = 0
+    max_active_requests = 0
+
+    active_by_domain = defaultdict(int)
+    max_active_by_domain = defaultdict(int)
+
+    async def fake_request(url):
+        nonlocal active_requests
+        nonlocal max_active_requests
+
+        domain = urlparse(url).hostname
+
+        async with crawler.semaphore_manager.limit(url):
+
+            active_requests += 1
+            active_by_domain[domain] += 1
+
+            max_active_requests = max(
+                max_active_requests,
+                active_requests
+            )
+
+            max_active_by_domain[domain] = max(
+                max_active_by_domain[domain],
+                active_by_domain[domain]
+            )
+
+            # Имитируем HTTP-запрос.
+            await asyncio.sleep(0.2)
+
+            active_requests -= 1
+            active_by_domain[domain] -= 1
+
+    urls = [
+        "https://example.com/page1",
+        "https://example.com/page2",
+        "https://python.org/page1",
+        "https://python.org/page2",
+        "https://github.com/page1",
+        "https://github.com/page2"
+    ]
+
+    try:
+        await asyncio.gather(
+            *(fake_request(url) for url in urls)
+        )
+
+        print(
+            "Максимум одновременных запросов:",
+            max_active_requests
+        )
+
+        print(
+            "Максимум запросов к одному домену:",
+            dict(max_active_by_domain)
+        )
+
+        assert max_active_requests <= 2
+
+        for domain, count in max_active_by_domain.items():
+            assert count <= 1
+
+        print("Глобальное ограничение работает!")
+        print("Доменное ограничение работает!")
+
+    finally:
+        await crawler.close()
+
 
 # ============================================================
-# 5. Демонстрация краулера
+# 6. Демонстрация краулера
 # ============================================================
 
 async def demo_crawler():
@@ -740,7 +834,7 @@ async def demo_crawler():
 
 
 # ============================================================
-# 6. Главная функция
+# 7. Главная функция
 # ============================================================
 
 async def main():
@@ -750,6 +844,8 @@ async def main():
     await test_different_domains()
 
     await test_blocked_url()
+
+    await test_semaphore_limits()
 
     await test_robots_parser()
 
